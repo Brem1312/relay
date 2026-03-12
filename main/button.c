@@ -1,17 +1,13 @@
 /**
- * @file relay_button_driver.c
- * @brief Volet Roulant relay driver — ESP32-C6
+ * @file button.c
+ * @brief Button input driver — ISR, debounce, FSM, config mode — ESP32-C6
+ *
+ * Depends on relay.h / relay.c for motor control.
  *
  * FSM (normal mode):
  *   IDLE    + short press → start motor in pressed direction → RUNNING (toggle)
  *   IDLE    + long press  → start motor while held → RUNNING, stop on release
  *   RUNNING + any press   → stop motor             → IDLE
- *
- * Long press detection:
- *   Motor starts immediately on fall (direction unknown at that point).
- *   On rise of the initiating button:
- *     held >= LONG_PRESS_MS → stop (hold-to-run)
- *     held <  LONG_PRESS_MS → keep running (short press / toggle)
  *
  * Config mode (hold both buttons 6s):
  *   Short press UP   → full travel time +1s
@@ -19,7 +15,9 @@
  *   Hold both 6s     → save and exit
  */
 
-#include "relay_button_driver.h"
+#include "button.h"
+#include "relay.h"
+#include "led.h"
 
 #include <stdatomic.h>
 #include <inttypes.h>
@@ -30,7 +28,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
-static const char *TAG = "RELAY_DRV";
+static const char *TAG = "BUTTON";
 
 static inline int64_t ms_to_us(int64_t ms) { return ms * 1000LL; }
 
@@ -44,91 +42,21 @@ typedef struct {
     int64_t    timestamp;   /* esp_timer_get_time() µs */
 } btn_event_t;
 
-/* Per-button debounce state */
 typedef struct {
     bool    is_pressed;
     int64_t last_fall_ts;
     int64_t last_rise_ts;
-    int64_t ignore_until_ts;  /* reject falls before this µs */
+    int64_t ignore_until_ts;
 } btn_state_t;
 
-/* Non-blocking interlock FSM */
 typedef enum { ILOCK_NONE=0, ILOCK_TO_UP, ILOCK_TO_DOWN } ilock_dir_t;
 
 /* ══════════════════════════════════════════════════════════════
  *  PRIVATE STATE
  * ══════════════════════════════════════════════════════════════ */
 
-static atomic_int    g_motor_state        = MOTOR_IDLE;
 static QueueHandle_t g_btn_queue          = NULL;
-static atomic_int    g_full_travel_ms     = FULL_TRAVEL_MS_DEFAULT;
 static atomic_int    g_btn_overflow_count = 0;
-
-/* ══════════════════════════════════════════════════════════════
- *  MOTOR HELPERS  (handler task is sole GPIO owner)
- * ══════════════════════════════════════════════════════════════ */
-
-static void motor_set(motor_state_t s)
-{
-    switch (s) {
-        case MOTOR_IDLE:
-            gpio_set_level(PIN_RELAY_UP,   RELAY_OFF);
-            gpio_set_level(PIN_RELAY_DOWN, RELAY_OFF);
-            ESP_LOGI(TAG, "STOP");
-            break;
-        case MOTOR_UP:
-            gpio_set_level(PIN_RELAY_DOWN, RELAY_OFF);
-            gpio_set_level(PIN_RELAY_UP,   RELAY_ON);
-            ESP_LOGI(TAG, "UP");
-            break;
-        case MOTOR_DOWN:
-            gpio_set_level(PIN_RELAY_UP,   RELAY_OFF);
-            gpio_set_level(PIN_RELAY_DOWN, RELAY_ON);
-            ESP_LOGI(TAG, "DOWN");
-            break;
-    }
-    atomic_store(&g_motor_state, s);
-}
-
-static void relay_init(void)
-{
-    gpio_config_t cfg = {
-        .pin_bit_mask = (1ULL << PIN_RELAY_UP) | (1ULL << PIN_RELAY_DOWN),
-        .mode         = GPIO_MODE_OUTPUT,
-        .pull_up_en   = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&cfg);
-    motor_set(MOTOR_IDLE);
-    ESP_LOGI(TAG, "Relays init (UP=GPIO%d, DOWN=GPIO%d)",
-             PIN_RELAY_UP, PIN_RELAY_DOWN);
-}
-
-/* ══════════════════════════════════════════════════════════════
- *  PUBLIC API
- * ══════════════════════════════════════════════════════════════ */
-
-void relay_stop(void)
-{
-    if (atomic_load(&g_motor_state) != MOTOR_IDLE)
-        motor_set(MOTOR_IDLE);
-}
-
-motor_state_t relay_get_state(void)
-{
-    return (motor_state_t)atomic_load(&g_motor_state);
-}
-
-int relay_get_full_travel_ms(void)
-{
-    return atomic_load(&g_full_travel_ms);
-}
-
-int relay_get_btn_overflow_count(void)
-{
-    return atomic_load(&g_btn_overflow_count);
-}
 
 /* ══════════════════════════════════════════════════════════════
  *  ISR
@@ -150,11 +78,6 @@ static void IRAM_ATTR gpio_isr_handler(void *arg)
 
 /* ══════════════════════════════════════════════════════════════
  *  DEBOUNCE FILTERS
- *
- *  handle_fall: rejects falls while pressed, in ignore window,
- *               or within DEBOUNCE_MS of last fall/rise.
- *  handle_rise: rejects orphan rises and contact-bounce rises.
- *               Sets ignore_until_ts to block post-release artifacts.
  * ══════════════════════════════════════════════════════════════ */
 
 static bool handle_fall(btn_state_t *btn, int64_t ts, int64_t now_us)
@@ -186,15 +109,17 @@ static bool handle_rise(btn_state_t *btn, int64_t ts, int64_t now_us)
 
 static void run_config_mode(void)
 {
+    led_set_mode(LED_BREATHING);
+
     ESP_LOGI(TAG, "╔══════════════════════════════════╗");
     ESP_LOGI(TAG, "║       CONFIG MODE ENTERED        ║");
     ESP_LOGI(TAG, "╚══════════════════════════════════╝");
     ESP_LOGI(TAG, "  UP   = +1s | DOWN = -1s");
     ESP_LOGI(TAG, "  Hold both 6s = save & exit");
     ESP_LOGI(TAG, "  Full travel : %ds",
-             atomic_load(&g_full_travel_ms) / 1000);
+             relay_get_full_travel_ms() / 1000);
 
-    int working_ms = atomic_load(&g_full_travel_ms);
+    int working_ms = relay_get_full_travel_ms();
 
     btn_event_t evt;
     btn_state_t up   = {0};
@@ -208,9 +133,9 @@ static void run_config_mode(void)
         bool got = xQueueReceive(g_btn_queue, &evt, pdMS_TO_TICKS(CONFIG_POLL_MS));
         int64_t now_us = esp_timer_get_time();
 
-        /* Check exit condition */
         if (both_held && (now_us - both_held_since) / 1000 >= CONFIG_HOLD_MS) {
-            atomic_store(&g_full_travel_ms, working_ms);
+            relay_save_full_travel_ms(working_ms);
+            led_set_mode(LED_OFF);
             ESP_LOGI(TAG, "╔══════════════════════════════════╗");
             ESP_LOGI(TAG, "║       CONFIG SAVED & EXIT        ║");
             ESP_LOGI(TAG, "╚══════════════════════════════════╝");
@@ -246,12 +171,12 @@ static void run_config_mode(void)
                 continue;
             }
 
-            /* Short press only (held_ms < CONFIG_HOLD_MS threshold) */
             int64_t held_ms = (now_us - btn->last_fall_ts) / 1000;
             if (held_ms < CONFIG_HOLD_MS) {
                 working_ms += is_up ? FULL_TRAVEL_MS_STEP : -FULL_TRAVEL_MS_STEP;
                 if (working_ms > FULL_TRAVEL_MS_MAX) working_ms = FULL_TRAVEL_MS_MAX;
                 if (working_ms < FULL_TRAVEL_MS_MIN) working_ms = FULL_TRAVEL_MS_MIN;
+                led_pulse(LED_PULSE_MS);
                 ESP_LOGI(TAG, "  Full travel : %ds", working_ms / 1000);
             }
         }
@@ -260,24 +185,6 @@ static void run_config_mode(void)
 
 /* ══════════════════════════════════════════════════════════════
  *  HANDLER TASK
- *
- *  FSM states: MOTOR_IDLE / MOTOR_RUNNING (UP or DOWN)
- *
- *  IDLE    + confirmed fall → start interlock → energise relay → RUNNING
- *  RUNNING + confirmed fall → stop → IDLE
- *                                    lock out button for STOP_LOCKOUT_MS
- *
- *  Long press detection:
- *    Motor starts immediately on every fall from IDLE.
- *    long_press_active tracks that we are waiting to evaluate the press.
- *    On rise of the initiating button:
- *      held >= LONG_PRESS_MS → stop motor (hold-to-run semantics)
- *      held <  LONG_PRESS_MS → motor keeps running (toggle semantics)
- *
- *  Interlock (non-blocking):
- *    De-energise opposite GPIO immediately.
- *    Set ilock_dir + ilock_deadline.
- *    On next iteration after deadline: energise target GPIO.
  * ══════════════════════════════════════════════════════════════ */
 
 static void button_handler_task(void *pvParameters)
@@ -292,8 +199,11 @@ static void button_handler_task(void *pvParameters)
     ilock_dir_t ilock_dir      = ILOCK_NONE;
     int64_t     ilock_deadline = 0;
 
-    bool    long_press_active    = false;  /* waiting to evaluate initiating button rise */
-    bool    motor_started_by_up  = false;  /* which button started the current run       */
+    bool    long_press_active    = false;
+    bool    motor_started_by_up  = false;
+
+    /* Need direct access to g_motor_state for the RUNNING check */
+    extern atomic_int g_motor_state;
 
     while (1) {
         bool got = xQueueReceive(g_btn_queue, &evt, pdMS_TO_TICKS(BTN_TASK_POLL_MS));
@@ -314,7 +224,6 @@ static void button_handler_task(void *pvParameters)
             up   = (btn_state_t){0};
             down = (btn_state_t){0};
             run_config_mode();
-            /* Block both buttons after config exit */
             int64_t unblock = esp_timer_get_time() + ms_to_us(STOP_LOCKOUT_MS);
             up   = (btn_state_t){ .ignore_until_ts = unblock };
             down = (btn_state_t){ .ignore_until_ts = unblock };
@@ -332,7 +241,6 @@ static void button_handler_task(void *pvParameters)
         if (!is_fall) {
             if (!handle_rise(btn, evt.timestamp, now_us)) continue;
 
-            /* Track both_held release for config detection */
             if (both_held) {
                 int64_t held_ms = (now_us - both_held_since) / 1000;
                 if (held_ms < CONFIG_HOLD_MS) {
@@ -341,7 +249,6 @@ static void button_handler_task(void *pvParameters)
                 }
             }
 
-            /* Long-press evaluation: only for the button that started the run */
             if (long_press_active && (is_up == motor_started_by_up)) {
                 long_press_active = false;
                 int64_t held_ms = (btn->last_rise_ts - btn->last_fall_ts) / 1000;
@@ -354,13 +261,12 @@ static void button_handler_task(void *pvParameters)
                     ESP_LOGI(TAG, "Short press — motor keeps running (%lldms)", held_ms);
                 }
             }
-            continue;  /* rises have no other motor effect in normal mode */
+            continue;
         }
 
         /* ── Falling edge ────────────────────────────────────── */
         if (!handle_fall(btn, evt.timestamp, now_us)) continue;
 
-        /* Both buttons down → potential config entry */
         if (up.is_pressed && down.is_pressed) {
             ilock_dir         = ILOCK_NONE;
             long_press_active = false;
@@ -379,7 +285,6 @@ static void button_handler_task(void *pvParameters)
             ilock_dir         = ILOCK_NONE;
             long_press_active = false;
             motor_set(MOTOR_IDLE);
-            /* Lockout this button so the release doesn't re-trigger */
             btn->is_pressed      = false;
             btn->ignore_until_ts = now_us + ms_to_us(STOP_LOCKOUT_MS);
             ESP_LOGI(TAG, "Press → STOP");
@@ -397,11 +302,17 @@ static void button_handler_task(void *pvParameters)
 }
 
 /* ══════════════════════════════════════════════════════════════
- *  BUTTON INIT
+ *  INIT
  * ══════════════════════════════════════════════════════════════ */
 
-static void button_init(void)
+void button_driver_init(void)
 {
+    g_btn_queue = xQueueCreate(BTN_QUEUE_SIZE, sizeof(btn_event_t));
+    if (g_btn_queue == NULL) {
+        ESP_LOGE(TAG, "Fatal: queue alloc failed");
+        return;
+    }
+
     gpio_config_t cfg = {
         .pin_bit_mask = (1ULL << PIN_BTN_UP) | (1ULL << PIN_BTN_DOWN),
         .mode         = GPIO_MODE_INPUT,
@@ -420,26 +331,17 @@ static void button_init(void)
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_DOWN,
         gpio_isr_handler, (void *)(uintptr_t)PIN_BTN_DOWN));
 
+    xTaskCreate(button_handler_task, "btn_handler", 4096, NULL, 5, NULL);
+
     ESP_LOGI(TAG, "Buttons init (UP=GPIO%d, DOWN=GPIO%d) [ISR, anyedge]",
              PIN_BTN_UP, PIN_BTN_DOWN);
 }
 
 /* ══════════════════════════════════════════════════════════════
- *  ENTRY POINT
+ *  PUBLIC API
  * ══════════════════════════════════════════════════════════════ */
 
-void relay_button_driver_start(void)
+int relay_get_btn_overflow_count(void)
 {
-    relay_init();
-
-    g_btn_queue = xQueueCreate(BTN_QUEUE_SIZE, sizeof(btn_event_t));
-    if (g_btn_queue == NULL) {
-        ESP_LOGE(TAG, "Fatal: queue alloc failed");
-        return;
-    }
-
-    button_init();
-    xTaskCreate(button_handler_task, "btn_handler", 4096, NULL, 5, NULL);
-    ESP_LOGI(TAG, "Driver started | full travel default: %dms",
-             FULL_TRAVEL_MS_DEFAULT);
+    return atomic_load(&g_btn_overflow_count);
 }
