@@ -1,8 +1,6 @@
-#include <stdio.h>
-
 /**
  * @file main.c
- * @brief Volet Roulant — ESP32-C6
+ * @brief Volet Roulant — ESP32-C6 entry point
  */
 
 #include "relay.h"
@@ -17,7 +15,7 @@ void app_main(void)
     led_init();
     button_driver_init();
 
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
+    /* All work is done in FreeRTOS tasks. app_main's task is no longer
+     * needed — delete it to free the stack (typically ~3KB). */
+    vTaskDelete(NULL);
+}   

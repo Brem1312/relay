@@ -2,17 +2,14 @@
  * @file button.c
  * @brief Button input driver — ISR, debounce, FSM, config mode — ESP32-C6
  *
- * Depends on relay.h / relay.c for motor control.
- *
  * FSM (normal mode):
  *   IDLE    + short press → start motor in pressed direction → RUNNING (toggle)
- *   IDLE    + long press  → start motor while held → RUNNING, stop on release
- *   RUNNING + any press   → stop motor             → IDLE
+ *   IDLE    + long press  → motor runs while held, stops on release
+ *   RUNNING + any press   → stop → IDLE
  *
  * Config mode (hold both buttons 6s):
- *   Short press UP   → full travel time +1s
- *   Short press DOWN → full travel time -1s
- *   Hold both 6s     → save and exit
+ *   Short UP / DOWN → full travel ±1s
+ *   Hold both 6s    → save to NVS and exit
  */
 
 #include "button.h"
@@ -23,6 +20,7 @@
 #include <inttypes.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_err.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -38,8 +36,9 @@ static inline int64_t ms_to_us(int64_t ms) { return ms * 1000LL; }
 
 typedef struct {
     gpio_num_t pin;
-    int        level;       /* 0 = press, 1 = release */
-    int64_t    timestamp;   /* esp_timer_get_time() µs */
+    int        level;     /* 0 = press, 1 = release */
+    int64_t    timestamp; /* esp_timer_get_time() µs */
+    bool       is_remote; /* true = remote GPIO, false = physical button */
 } btn_event_t;
 
 typedef struct {
@@ -69,6 +68,7 @@ static void IRAM_ATTR gpio_isr_handler(void *arg)
         .pin       = pin,
         .level     = gpio_get_level(pin),
         .timestamp = esp_timer_get_time(),
+        .is_remote = (pin == PIN_BTN_UP_REMOTE || pin == PIN_BTN_DOWN_REMOTE),
     };
     BaseType_t woke = pdFALSE;
     if (xQueueSendFromISR(g_btn_queue, &evt, &woke) != pdPASS)
@@ -80,12 +80,13 @@ static void IRAM_ATTR gpio_isr_handler(void *arg)
  *  DEBOUNCE FILTERS
  * ══════════════════════════════════════════════════════════════ */
 
-static bool handle_fall(btn_state_t *btn, int64_t ts, int64_t now_us)
+/* now_us removed from handle_fall — it was accepted but never used */
+static bool handle_fall(btn_state_t *btn, int64_t ts)
 {
-    if (btn->is_pressed)                                           return false;
-    if (ts  < btn->ignore_until_ts)                                return false;
-    if (ts  - btn->last_fall_ts < ms_to_us(DEBOUNCE_MS))          return false;
-    if (ts  - btn->last_rise_ts < ms_to_us(DEBOUNCE_MS))          return false;
+    if (btn->is_pressed)                                          return false;
+    if (ts < btn->ignore_until_ts)                                return false;
+    if (ts - btn->last_fall_ts < ms_to_us(DEBOUNCE_MS))          return false;
+    if (ts - btn->last_rise_ts < ms_to_us(DEBOUNCE_MS))          return false;
 
     btn->last_fall_ts = ts;
     btn->is_pressed   = true;
@@ -94,14 +95,47 @@ static bool handle_fall(btn_state_t *btn, int64_t ts, int64_t now_us)
 
 static bool handle_rise(btn_state_t *btn, int64_t ts, int64_t now_us)
 {
-    if (!btn->is_pressed)                                          return false;
-    if (ts - btn->last_fall_ts < ms_to_us(BOUNCE_WINDOW_MS))      return false;
+    if (!btn->is_pressed)                                         return false;
+    if (ts - btn->last_fall_ts < ms_to_us(BOUNCE_WINDOW_MS))     return false;
 
     btn->last_rise_ts    = ts;
     btn->is_pressed      = false;
     btn->ignore_until_ts = now_us + ms_to_us(BOUNCE_WINDOW_MS);
     return true;
 }
+
+/* ══════════════════════════════════════════════════════════════
+ *  QUEUE DRAIN HELPER
+ *
+ *  Explicit drain instead of xQueueReset() — intent documented
+ *  at each call site. Used at config entry/exit boundaries.
+ * ══════════════════════════════════════════════════════════════ */
+
+static void drain_btn_queue(void)
+{
+    btn_event_t discard;
+    while (xQueueReceive(g_btn_queue, &discard, 0) == pdTRUE) { /* drop */ }
+}
+/* Wait until both buttons are physically released (both GPIOs read HIGH).
+ * Called at config entry and exit — fingers are still on the buttons when
+ * the 6s threshold is detected. Blocks until both fingers have lifted,
+ * then drains any events that accumulated during the wait.
+ * Only call from task context — uses vTaskDelay. */
+static void wait_for_both_released(void)
+{
+    ESP_LOGI(TAG, "  Waiting for buttons to be released...");
+    while (gpio_get_level(PIN_BTN_UP)          == 0 ||
+           gpio_get_level(PIN_BTN_DOWN)        == 0 ||
+           gpio_get_level(PIN_BTN_UP_REMOTE)   == 0 ||
+           gpio_get_level(PIN_BTN_DOWN_REMOTE) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    /* Settle window: absorb bounce from the release itself */
+    vTaskDelay(pdMS_TO_TICKS(BOUNCE_WINDOW_MS));
+    drain_btn_queue();
+    ESP_LOGI(TAG, "  Buttons released — ready for input");
+}
+
 
 /* ══════════════════════════════════════════════════════════════
  *  CONFIG MODE
@@ -127,7 +161,8 @@ static void run_config_mode(void)
     bool    both_held       = false;
     int64_t both_held_since = 0;
 
-    xQueueReset(g_btn_queue);
+    /* Wait for fingers to physically lift before accepting config input */
+    wait_for_both_released();
 
     while (1) {
         bool got = xQueueReceive(g_btn_queue, &evt, pdMS_TO_TICKS(CONFIG_POLL_MS));
@@ -140,7 +175,8 @@ static void run_config_mode(void)
             ESP_LOGI(TAG, "║       CONFIG SAVED & EXIT        ║");
             ESP_LOGI(TAG, "╚══════════════════════════════════╝");
             ESP_LOGI(TAG, "  Full travel : %ds", working_ms / 1000);
-            xQueueReset(g_btn_queue);
+            /* Wait for fingers to physically lift before returning to normal mode */
+            wait_for_both_released();
             return;
         }
 
@@ -151,7 +187,7 @@ static void run_config_mode(void)
         btn_state_t *btn = is_up ? &up : &down;
 
         if (is_fall) {
-            if (!handle_fall(btn, evt.timestamp, now_us)) continue;
+            if (!handle_fall(btn, evt.timestamp)) continue;
 
             if (up.is_pressed && down.is_pressed && !both_held) {
                 both_held       = true;
@@ -165,7 +201,7 @@ static void run_config_mode(void)
                 int64_t held_ms = (now_us - both_held_since) / 1000;
                 if (held_ms < CONFIG_HOLD_MS) {
                     both_held = false;
-                    ESP_LOGI(TAG, "  Released too early (%lldms) — still in config",
+                    ESP_LOGI(TAG, "  Released too early (%" PRId64 "ms) — still in config",
                              held_ms);
                 }
                 continue;
@@ -190,20 +226,17 @@ static void run_config_mode(void)
 static void button_handler_task(void *pvParameters)
 {
     btn_event_t evt;
-    btn_state_t up   = {0};
-    btn_state_t down = {0};
+    btn_state_t up        = {0};   /* physical UP   */
+    btn_state_t down      = {0};   /* physical DOWN */
+    btn_state_t up_rem    = {0};   /* remote UP     */
+    btn_state_t down_rem  = {0};   /* remote DOWN   */
 
-    bool    both_held       = false;
-    int64_t both_held_since = 0;
-
-    ilock_dir_t ilock_dir      = ILOCK_NONE;
+    bool    both_held         = false;
+    int64_t both_held_since   = 0;
+    ilock_dir_t ilock_dir     = ILOCK_NONE;
     int64_t     ilock_deadline = 0;
-
-    bool    long_press_active    = false;
-    bool    motor_started_by_up  = false;
-
-    /* Need direct access to g_motor_state for the RUNNING check */
-    extern atomic_int g_motor_state;
+    bool    long_press_active  = false;
+    bool    motor_started_by_up = false;
 
     while (1) {
         bool got = xQueueReceive(g_btn_queue, &evt, pdMS_TO_TICKS(BTN_TASK_POLL_MS));
@@ -211,7 +244,7 @@ static void button_handler_task(void *pvParameters)
 
         /* ── Complete pending interlock ──────────────────────── */
         if (ilock_dir != ILOCK_NONE && now_us >= ilock_deadline) {
-            motor_set(ilock_dir == ILOCK_TO_UP ? MOTOR_UP : MOTOR_DOWN);
+            relay_apply_move(ilock_dir == ILOCK_TO_UP);
             ilock_dir = ILOCK_NONE;
         }
 
@@ -220,22 +253,42 @@ static void button_handler_task(void *pvParameters)
             ilock_dir         = ILOCK_NONE;
             long_press_active = false;
             both_held         = false;
-            motor_set(MOTOR_IDLE);
-            up   = (btn_state_t){0};
-            down = (btn_state_t){0};
+            relay_stop();
+            up       = (btn_state_t){0};
+            down     = (btn_state_t){0};
+            up_rem   = (btn_state_t){0};
+            down_rem = (btn_state_t){0};
             run_config_mode();
+            /* Block both buttons post-config — fingers still lifting */
             int64_t unblock = esp_timer_get_time() + ms_to_us(STOP_LOCKOUT_MS);
-            up   = (btn_state_t){ .ignore_until_ts = unblock };
-            down = (btn_state_t){ .ignore_until_ts = unblock };
-            xQueueReset(g_btn_queue);
+            up       = (btn_state_t){ .ignore_until_ts = unblock };
+            down     = (btn_state_t){ .ignore_until_ts = unblock };
+            up_rem   = (btn_state_t){ .ignore_until_ts = unblock };
+            down_rem = (btn_state_t){ .ignore_until_ts = unblock };
+            /* Deliberate purge: discard lift-off events */
+            drain_btn_queue();
             continue;
         }
 
         if (!got) continue;
 
-        bool is_up   = (evt.pin == PIN_BTN_UP);
-        bool is_fall = (evt.level == 0);
-        btn_state_t *btn = is_up ? &up : &down;
+        bool is_up     = (evt.pin == PIN_BTN_UP || evt.pin == PIN_BTN_UP_REMOTE);
+        bool is_fall   = (evt.level == 0);
+        bool is_remote = evt.is_remote; /* tagged at ISR time */
+
+        /* Route event to the correct per-button debounce state */
+        btn_state_t *btn;
+        if      (evt.pin == PIN_BTN_UP)          btn = &up;
+        else if (evt.pin == PIN_BTN_DOWN)         btn = &down;
+        else if (evt.pin == PIN_BTN_UP_REMOTE)    btn = &up_rem;
+        else                                      btn = &down_rem;
+
+        /* ── Remote mutual exclusion ─────────────────────────
+         * If one remote button is already pressed, ignore falls from
+         * the other remote button. Physical buttons are not affected. */
+        if (is_remote && is_fall &&
+            (up_rem.is_pressed || down_rem.is_pressed ||
+             up.is_pressed     || down.is_pressed)) continue;
 
         /* ── Rising edge ─────────────────────────────────────── */
         if (!is_fall) {
@@ -254,23 +307,25 @@ static void button_handler_task(void *pvParameters)
                 int64_t held_ms = (btn->last_rise_ts - btn->last_fall_ts) / 1000;
                 if (held_ms >= LONG_PRESS_MS) {
                     ilock_dir = ILOCK_NONE;
-                    motor_set(MOTOR_IDLE);
+                    relay_stop();
                     btn->ignore_until_ts = now_us + ms_to_us(STOP_LOCKOUT_MS);
-                    ESP_LOGI(TAG, "Long press release → STOP (%lldms)", held_ms);
+                    ESP_LOGI(TAG, "Long press release → STOP (%" PRId64 "ms)", held_ms);
                 } else {
-                    ESP_LOGI(TAG, "Short press — motor keeps running (%lldms)", held_ms);
+                    ESP_LOGI(TAG, "Short press — motor keeps running (%" PRId64 "ms)",
+                             held_ms);
                 }
             }
             continue;
         }
 
         /* ── Falling edge ────────────────────────────────────── */
-        if (!handle_fall(btn, evt.timestamp, now_us)) continue;
+        if (!handle_fall(btn, evt.timestamp)) continue;
 
-        if (up.is_pressed && down.is_pressed) {
+        /* Config entry — physical buttons only, remote buttons excluded */
+        if (!is_remote && up.is_pressed && down.is_pressed) {
             ilock_dir         = ILOCK_NONE;
             long_press_active = false;
-            motor_set(MOTOR_IDLE);
+            relay_stop();
             if (!both_held) {
                 both_held       = true;
                 both_held_since = now_us;
@@ -278,26 +333,28 @@ static void button_handler_task(void *pvParameters)
             }
             continue;
         }
-        both_held = false;
+        if (!is_remote) both_held = false;
 
         /* ── RUNNING: any press → stop ───────────────────────── */
-        if (atomic_load(&g_motor_state) != MOTOR_IDLE || ilock_dir != ILOCK_NONE) {
+        if (relay_get_state() != MOTOR_IDLE || ilock_dir != ILOCK_NONE) {
             ilock_dir         = ILOCK_NONE;
             long_press_active = false;
-            motor_set(MOTOR_IDLE);
+            relay_stop();
             btn->is_pressed      = false;
             btn->ignore_until_ts = now_us + ms_to_us(STOP_LOCKOUT_MS);
             ESP_LOGI(TAG, "Press → STOP");
             continue;
         }
 
-        /* ── IDLE: press → start ─────────────────────────────── */
-        gpio_set_level(is_up ? PIN_RELAY_DOWN : PIN_RELAY_UP, RELAY_OFF);
+        /* ── IDLE: press → start non-blocking interlock ─────── */
+        relay_cut_opposite(is_up);   /* de-energise opposite relay via relay.c */
         ilock_dir           = is_up ? ILOCK_TO_UP : ILOCK_TO_DOWN;
         ilock_deadline      = now_us + ms_to_us(RELAY_INTERLOCK_MS);
         long_press_active   = true;
         motor_started_by_up = is_up;
-        ESP_LOGI(TAG, "%s pressed → starting", is_up ? "UP" : "DOWN");
+        ESP_LOGI(TAG, "%s pressed -> starting [%s]",
+                 is_up ? "UP" : "DOWN",
+                 is_remote ? "REMOTE" : "PHYSICAL");
     }
 }
 
@@ -314,13 +371,14 @@ void button_driver_init(void)
     }
 
     gpio_config_t cfg = {
-        .pin_bit_mask = (1ULL << PIN_BTN_UP) | (1ULL << PIN_BTN_DOWN),
+        .pin_bit_mask = (1ULL << PIN_BTN_UP)        | (1ULL << PIN_BTN_DOWN) |
+                         (1ULL << PIN_BTN_UP_REMOTE) | (1ULL << PIN_BTN_DOWN_REMOTE),
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type    = GPIO_INTR_ANYEDGE,
     };
-    gpio_config(&cfg);
+    ESP_ERROR_CHECK(gpio_config(&cfg));
 
     esp_err_t err = gpio_install_isr_service(0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
@@ -330,18 +388,26 @@ void button_driver_init(void)
         gpio_isr_handler, (void *)(uintptr_t)PIN_BTN_UP));
     ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_DOWN,
         gpio_isr_handler, (void *)(uintptr_t)PIN_BTN_DOWN));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_UP_REMOTE,
+        gpio_isr_handler, (void *)(uintptr_t)PIN_BTN_UP_REMOTE));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(PIN_BTN_DOWN_REMOTE,
+        gpio_isr_handler, (void *)(uintptr_t)PIN_BTN_DOWN_REMOTE));
 
-    xTaskCreate(button_handler_task, "btn_handler", 4096, NULL, 5, NULL);
+    /* Check xTaskCreate — failure = heap exhausted */
+    BaseType_t ret = xTaskCreate(button_handler_task, "btn_handler",
+                                 4096, NULL, 5, NULL);
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Fatal: failed to create btn_handler task");
+        return;
+    }
 
-    ESP_LOGI(TAG, "Buttons init (UP=GPIO%d, DOWN=GPIO%d) [ISR, anyedge]",
-             PIN_BTN_UP, PIN_BTN_DOWN);
+    ESP_LOGI(TAG, "Buttons init physical(UP=%d DOWN=%d) remote(UP=%d DOWN=%d)",
+             PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_UP_REMOTE, PIN_BTN_DOWN_REMOTE);
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  PUBLIC API
- * ══════════════════════════════════════════════════════════════ */
+/* ──────────────────────────────────────────────────────────── */
 
-int relay_get_btn_overflow_count(void)
+int button_get_overflow_count(void)
 {
     return atomic_load(&g_btn_overflow_count);
 }

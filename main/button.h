@@ -9,15 +9,21 @@
 #include "driver/gpio.h"
 
 /* ─── PINS ───────────────────────────────────────────────────── */
-#define PIN_BTN_UP      GPIO_NUM_12
-#define PIN_BTN_DOWN    GPIO_NUM_13
+#define PIN_BTN_UP          GPIO_NUM_12   /* physical button UP               */
+#define PIN_BTN_DOWN        GPIO_NUM_13   /* physical button DOWN              */
+#define PIN_BTN_UP_REMOTE   GPIO_NUM_6    /* remote command UP (active LOW)    */
+#define PIN_BTN_DOWN_REMOTE GPIO_NUM_7    /* remote command DOWN (active LOW)  */
+
+/* Remote buttons behave identically to physical buttons (short/long press).
+ * Holding both remote buttons does NOT enter config mode —
+ * config entry requires the two physical buttons only. */
 
 /* ─── TIMING ─────────────────────────────────────────────────── */
-#define DEBOUNCE_MS     50      /* inter-press debounce (ms)             */
+#define DEBOUNCE_MS      50     /* inter-press debounce (ms)             */
 #define BOUNCE_WINDOW_MS 30     /* post-release artifact filter (ms)     */
-#define CONFIG_HOLD_MS  6000    /* hold both buttons to enter/exit config*/
-#define STOP_LOCKOUT_MS 300     /* lockout after stop press (ms)         */
-#define LONG_PRESS_MS   600     /* threshold: hold-to-run vs toggle (ms) */
+#define CONFIG_HOLD_MS   6000   /* hold both buttons to enter/exit config*/
+#define STOP_LOCKOUT_MS  300    /* lockout after stop press (ms)         */
+#define LONG_PRESS_MS    600    /* threshold: hold-to-run vs toggle (ms) */
 
 /* ─── TASK / QUEUE ───────────────────────────────────────────── */
 #define BTN_TASK_POLL_MS    20
@@ -32,7 +38,9 @@
 #endif
 
 /* ─── PUBLIC API ─────────────────────────────────────────────── */
-void button_driver_init(void);      /* create queue, init GPIOs, start task */
-int  relay_get_btn_overflow_count(void);
+void button_driver_init(void);
+
+/* FIX: renamed from relay_get_btn_overflow_count — belongs to button module */
+int  button_get_overflow_count(void);
 
 #endif /* BUTTON_H */
