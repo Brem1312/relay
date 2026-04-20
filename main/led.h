@@ -16,6 +16,10 @@
 
 #ifndef LED_H
 #define LED_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 
 #include "driver/ledc.h"
 
@@ -59,4 +63,8 @@ void led_set_mode(led_mode_t mode);
  */
 void led_pulse(int ms);
 
+
+#ifdef __cplusplus
+}
+#endif
 #endif /* LED_H */

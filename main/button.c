@@ -181,6 +181,8 @@ static void run_config_mode(void)
         }
 
         if (!got) continue;
+        if (evt.pin != PIN_BTN_UP && evt.pin != PIN_BTN_DOWN) continue;
+
 
         bool is_up   = (evt.pin == PIN_BTN_UP);
         bool is_fall = (evt.level == 0);

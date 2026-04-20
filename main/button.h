@@ -5,7 +5,9 @@
 
 #ifndef BUTTON_H
 #define BUTTON_H
-
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "driver/gpio.h"
 
 /* ─── PINS ───────────────────────────────────────────────────── */
@@ -43,4 +45,8 @@ void button_driver_init(void);
 /* FIX: renamed from relay_get_btn_overflow_count — belongs to button module */
 int  button_get_overflow_count(void);
 
+
+#ifdef __cplusplus
+}
+#endif
 #endif /* BUTTON_H */

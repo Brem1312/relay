@@ -18,6 +18,9 @@
 
 #ifndef RELAY_H
 #define RELAY_H
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #include "driver/gpio.h"
 #include <stdbool.h>
@@ -46,8 +49,11 @@ typedef enum {
     MOTOR_DOWN
 } motor_state_t;
 
+
+typedef void *app_driver_handle_t;
+
 /* ─── PUBLIC API ─────────────────────────────────────────────── */
-void          relay_init(void);
+app_driver_handle_t          relay_init(void);
 void          relay_stop(void);
 motor_state_t relay_get_state(void);
 int           relay_get_full_travel_ms(void);
@@ -81,4 +87,19 @@ void relay_cut_opposite(bool going_up);
  */
 void relay_apply_move(bool going_up);
 
+
+/* ─── MOTOR STATE CALLBACK ───────────────────────────────────── */
+typedef void (*relay_motor_cb_t)(motor_state_t new_state);
+
+/**
+ * Register a callback invoked on every motor state transition.
+ * Called from task context (never ISR). Safe to call from C++.
+ * Pass NULL to unregister.
+ */
+void relay_set_motor_cb(relay_motor_cb_t cb);
+
+
+#ifdef __cplusplus
+}
+#endif
 #endif /* RELAY_H */

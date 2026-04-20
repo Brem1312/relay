@@ -50,7 +50,13 @@ static atomic_int      g_position_ms    = 0;    /* [0, full_travel_ms]        */
 static atomic_int      g_position_known = 0;    /* 0 = unknown, 1 = known     */
 static _Atomic int64_t g_motor_start_us = 0;    /* timestamp of last motor on */
 static atomic_int      g_last_direction = MOTOR_IDLE; /* direction of current/last run */
+static TaskHandle_t g_position_log_task = NULL;
+static relay_motor_cb_t g_motor_cb = NULL;
 
+void relay_set_motor_cb(relay_motor_cb_t cb)
+{
+    g_motor_cb = cb;
+}
 /* ══════════════════════════════════════════════════════════════
  *  POSITION HELPERS
  * ══════════════════════════════════════════════════════════════ */
@@ -77,6 +83,24 @@ static void position_save(void)
         ESP_LOGE(TAG, "position_save: nvs_commit failed: %s",
                  esp_err_to_name(err));
     nvs_close(h);
+}
+/* function that periodically logs position changes*/
+static void position_log_task(void *pvParameters)
+{
+    for (;;) {
+        /* Park until motor starts — motor_set() will notify us */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        /* Log every second while the motor is running */
+        while (atomic_load(&g_motor_state) != MOTOR_IDLE) {
+            int pct = relay_get_position_pct();
+            if (pct >= 0)
+                ESP_LOGI(TAG, "Position: %d%%", pct);
+            else
+                ESP_LOGI(TAG, "Position: unknown");
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+    }
 }
 
 /* Update position when the motor stops.
@@ -148,7 +172,9 @@ static void motor_set(motor_state_t s)
                            (atomic_load(&g_full_travel_ms) > 0
                                 ? atomic_load(&g_full_travel_ms) : 1)
                          : -1);
+            if (g_position_log_task) xTaskNotifyGive(g_position_log_task);
             break;
+
         case MOTOR_DOWN:
             gpio_set_level(PIN_RELAY_UP,   RELAY_OFF);
             gpio_set_level(PIN_RELAY_DOWN, RELAY_ON);
@@ -160,16 +186,18 @@ static void motor_set(motor_state_t s)
                            (atomic_load(&g_full_travel_ms) > 0
                                 ? atomic_load(&g_full_travel_ms) : 1)
                          : -1);
+            if (g_position_log_task) xTaskNotifyGive(g_position_log_task);
             break;
     }
     atomic_store(&g_motor_state, s);
+    if (g_motor_cb) g_motor_cb(s);   /* notify app_driver of state change */
 }
 
 /* ══════════════════════════════════════════════════════════════
  *  INIT
  * ══════════════════════════════════════════════════════════════ */
 
-void relay_init(void)
+app_driver_handle_t relay_init(void)
 {
     gpio_config_t cfg = {
         .pin_bit_mask = (1ULL << PIN_RELAY_UP) | (1ULL << PIN_RELAY_DOWN),
@@ -183,16 +211,7 @@ void relay_init(void)
     ESP_LOGI(TAG, "Relays init (UP=GPIO%d, DOWN=GPIO%d)",
              PIN_RELAY_UP, PIN_RELAY_DOWN);
 
-    /* NVS init */
-    esp_err_t nvs_err = nvs_flash_init();
-    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
-        nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS needs erase (%s) — reinitialising",
-                 esp_err_to_name(nvs_err));
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(nvs_err);
+
 
     /* Load persisted values */
     nvs_handle_t h;
@@ -235,6 +254,13 @@ void relay_init(void)
     } else {
         ESP_LOGI(TAG, "Position: unknown (will be estimated after first run)");
     }
+
+    BaseType_t ret = xTaskCreate(position_log_task, "pos_log_task", 
+                              2048, NULL, 3, &g_position_log_task); // live position tracking task
+    if (ret != pdPASS)
+        ESP_LOGE(TAG, "Fatal: failed to create pos_log_task");
+
+    return (app_driver_handle_t)1 ; /*dummy non null handle */
 }
 
 /* ══════════════════════════════════════════════════════════════
