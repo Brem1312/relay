@@ -189,6 +189,25 @@ public:
     }
 };
 
+static void report_initial_state_work(intptr_t ctx)
+{
+    uint16_t ep = (uint16_t)ctx;
+
+    int pct = relay_get_position_pct();
+
+    // If position unknown, default to 0 (fully closed — safe for a shutter)
+    uint16_t matter_val = (pct >= 0) ? (uint16_t)(10000 - (pct * 100)) : 10000;
+
+    WindowCovering::Attributes::CurrentPositionLiftPercent100ths::Set(ep, matter_val);
+    WindowCovering::Attributes::TargetPositionLiftPercent100ths::Set(ep, matter_val);
+    WindowCovering::Attributes::OperationalStatus::Set(ep, 0);
+
+    ESP_LOGI(TAG, "Initial state pushed: %s (%d%%)",
+             pct >= 0 ? "known" : "unknown — defaulting to closed",
+             pct >= 0 ? pct : 0);
+}
+
+
 static WindowCoveringDelegate s_delegate;
 
 void app_driver_set_delegate(uint16_t endpoint_id)
@@ -197,6 +216,11 @@ void app_driver_set_delegate(uint16_t endpoint_id)
     relay_set_motor_cb(on_motor_state_change);
     s_delegate.SetEndpoint(endpoint_id);
     WindowCovering::SetDefaultDelegate(endpoint_id, &s_delegate);
+
+
+        // Push initial state so the app sees the device as live immediately
+    (void)chip::DeviceLayer::PlatformMgr().ScheduleWork(
+        report_initial_state_work, (intptr_t)endpoint_id);    
 }
 
 /* ── Attribute update ───────────────────────────────────────── */

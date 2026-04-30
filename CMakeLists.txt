@@ -7,6 +7,10 @@ cmake_minimum_required(VERSION 3.5)
 set(PROJECT_VER "1.0")
 set(PROJECT_VER_NUMBER 1)
 
+if(CONFIG_VOLET_TRANSPORT_THREAD)
+    set(EXCLUDE_COMPONENTS esp_wifi wpa_supplicant esp_coex)
+endif()
+
 set(ESP_MATTER_PATH $ENV{ESP_MATTER_PATH})
 set(MATTER_SDK_PATH ${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip)
 

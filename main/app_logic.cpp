@@ -45,7 +45,9 @@ static const char *TAG = "app_logic";
     case chip::DeviceLayer::DeviceEventType::kCommissioningSessionStopped:
         ESP_LOGI(TAG, "Commissioning session stopped");
         break;
-
+    case chip::DeviceLayer::DeviceEventType::kServerReady:
+        esp_matter_ota_requestor_start();
+        break;
     case chip::DeviceLayer::DeviceEventType::kCommissioningWindowOpened:
         ESP_LOGI(TAG, "Commissioning window opened");
         MEMORY_PROFILER_DUMP_HEAP_STAT("commissioning window opened");
