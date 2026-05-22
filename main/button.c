@@ -349,14 +349,24 @@ static void button_handler_task(void *pvParameters)
         }
 
         /* ── IDLE: press → start non-blocking interlock ─────── */
+        /* Check if we're at a limit before accepting the press */
+        if (!relay_can_move_direction(is_up)) {
+            btn->is_pressed      = false;
+            btn->ignore_until_ts = now_us + ms_to_us(STOP_LOCKOUT_MS);
+            ESP_LOGI(TAG, "%s press ignored - at %s limit",
+                    is_up ? "UP" : "DOWN",
+                    is_up ? "top (100%%)" : "bottom (0%%)");
+            continue;
+        }
+
         relay_cut_opposite(is_up);   /* de-energise opposite relay via relay.c */
         ilock_dir           = is_up ? ILOCK_TO_UP : ILOCK_TO_DOWN;
         ilock_deadline      = now_us + ms_to_us(RELAY_INTERLOCK_MS);
         long_press_active   = true;
         motor_started_by_up = is_up;
         ESP_LOGI(TAG, "%s pressed -> starting [%s]",
-                 is_up ? "UP" : "DOWN",
-                 is_remote ? "REMOTE" : "PHYSICAL");
+                is_up ? "UP" : "DOWN",
+                is_remote ? "REMOTE" : "PHYSICAL");
     }
 }
 

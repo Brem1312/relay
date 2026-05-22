@@ -94,10 +94,20 @@ static void position_log_task(void *pvParameters)
         /* Log every second while the motor is running */
         while (atomic_load(&g_motor_state) != MOTOR_IDLE) {
             int pct = relay_get_position_pct();
-            if (pct >= 0)
+            if (pct >= 0) {
                 ESP_LOGI(TAG, "Position: %d%%", pct);
-            else
+                
+                /* Auto-stop at limits */
+                motor_state_t current_state = (motor_state_t)atomic_load(&g_motor_state);
+                if ((current_state == MOTOR_UP && pct >= 100) ||
+                    (current_state == MOTOR_DOWN && pct <= 0)) {
+                    ESP_LOGW(TAG, "Limit reached (%d%%) - auto-stopping motor", pct);
+                    relay_stop();
+                    break;
+                }
+            } else {
                 ESP_LOGI(TAG, "Position: unknown");
+            }
             vTaskDelay(pdMS_TO_TICKS(250));
         }
     }
@@ -344,4 +354,27 @@ void relay_cut_opposite(bool going_up)
 void relay_apply_move(bool going_up)
 {
     motor_set(going_up ? MOTOR_UP : MOTOR_DOWN);
+}
+
+bool relay_can_move_direction(bool going_up)
+{
+    int pct = relay_get_position_pct();
+    
+    /* Position unknown - allow movement to establish position */
+    if (pct < 0)
+        return true;
+    
+    /* At top limit (100%), cannot go up further */
+    if (going_up && pct >= 100) {
+        ESP_LOGW(TAG, "At top limit (100%%) - UP movement blocked");
+        return false;
+    }
+    
+    /* At bottom limit (0%), cannot go down further */
+    if (!going_up && pct <= 0) {
+        ESP_LOGW(TAG, "At bottom limit (0%%) - DOWN movement blocked");
+        return false;
+    }
+    
+    return true;
 }

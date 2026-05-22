@@ -26,7 +26,7 @@ extern "C" {
 #include <stdbool.h>
 
 /* ─── PINS ───────────────────────────────────────────────────── */
-#define PIN_RELAY_UP    GPIO_NUM_3
+#define PIN_RELAY_UP    GPIO_NUM_5
 #define PIN_RELAY_DOWN  GPIO_NUM_4
 
 /* ─── RELAY LEVELS ───────────────────────────────────────────── */
@@ -57,6 +57,7 @@ app_driver_handle_t          relay_init(void);
 void          relay_stop(void);
 motor_state_t relay_get_state(void);
 int           relay_get_full_travel_ms(void);
+bool relay_can_move_direction(bool going_up);
 void          relay_save_full_travel_ms(int ms);
 
 /**

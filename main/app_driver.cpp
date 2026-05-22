@@ -114,8 +114,7 @@ void app_driver_init(void)
 
 static void move_timer_cb(chip::System::Layer *layer, void *ctx)
 {
-    /* fix #1: removed s_timer_running = false                   */
-    /* fix #9: read from struct instead of bare global           */
+
     uint16_t endpoint_id   = s_pending_move.endpoint_id;
     uint16_t matter_target = s_pending_move.matter_target;
 
