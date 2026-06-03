@@ -26,8 +26,8 @@ extern "C" {
 #include <stdbool.h>
 
 /* ─── PINS ───────────────────────────────────────────────────── */
-#define PIN_RELAY_UP    GPIO_NUM_5
-#define PIN_RELAY_DOWN  GPIO_NUM_4
+#define PIN_RELAY_UP    GPIO_NUM_18
+#define PIN_RELAY_DOWN  GPIO_NUM_0
 
 /* ─── RELAY LEVELS ───────────────────────────────────────────── */
 #define RELAY_ON    1
@@ -38,9 +38,9 @@ extern "C" {
 
 /* ─── FULL TRAVEL CONFIG ─────────────────────────────────────── */
 #define FULL_TRAVEL_MS_DEFAULT  10000
-#define FULL_TRAVEL_MS_MIN      1000
-#define FULL_TRAVEL_MS_MAX      30000
-#define FULL_TRAVEL_MS_STEP     1000
+#define FULL_TRAVEL_MS_MIN      5000
+#define FULL_TRAVEL_MS_MAX      50000
+#define FULL_TRAVEL_MS_STEP     5000
 
 /* ─── MOTOR STATE ────────────────────────────────────────────── */
 typedef enum {

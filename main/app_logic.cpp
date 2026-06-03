@@ -47,6 +47,7 @@ static const char *TAG = "app_logic";
         break;
     case chip::DeviceLayer::DeviceEventType::kServerReady:
         esp_matter_ota_requestor_start();
+        app_driver_report_initial_state();
         break;
     case chip::DeviceLayer::DeviceEventType::kCommissioningWindowOpened:
         ESP_LOGI(TAG, "Commissioning window opened");

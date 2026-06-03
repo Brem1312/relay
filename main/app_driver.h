@@ -27,6 +27,9 @@
 
 void app_driver_set_delegate(uint16_t endpoint_id);
 
+void app_driver_report_initial_state(void);
+
+
 void app_driver_init(void);
 
 esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_t endpoint_id, uint32_t cluster_id,

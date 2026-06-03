@@ -28,12 +28,12 @@ static uint16_t s_cb_endpoint_id = 0;
 /* fix #1: removed s_timer_running (never set to true, unused)  */
 /* fix #9: replaced s_pending_matter_target with a struct that  */
 /*         also carries the endpoint_id                         */
-typedef struct {
+/* typedef struct {
     uint16_t endpoint_id;
     uint16_t matter_target;
-} pending_move_t;
+} pending_move_t; */
 
-static pending_move_t s_pending_move = { 0, UINT16_MAX };
+// static pending_move_t s_pending_move = { 0, UINT16_MAX };
 
 /* fix #9: motor cmd now carries endpoint_id so motor_task      */
 /*         can call report_position() without a global          */
@@ -99,8 +99,15 @@ static void motor_task(void *pvParam)
             vTaskDelay(pdMS_TO_TICKS(RELAY_INTERLOCK_MS));
             relay_apply_move(cmd.going_up);
             if (cmd.run_ms > 0) {
-                vTaskDelay(pdMS_TO_TICKS(cmd.run_ms));
-                relay_stop();
+                motor_timed_cmd_t next;
+                if (xQueueReceive(s_motor_queue, &next, pdMS_TO_TICKS(cmd.run_ms)) == pdTRUE) {
+                    /* New command arrived before run_ms elapsed — stop and loop */
+                    relay_stop();
+                    xQueueOverwrite(s_motor_queue, &next);
+                } else {
+                    /* run_ms elapsed normally */
+                    relay_stop();
+                }
             }
         }
     }
@@ -112,12 +119,22 @@ void app_driver_init(void)
     xTaskCreate(motor_task, "motor_task", 4096, NULL, 5, NULL);
 }
 
-static void move_timer_cb(chip::System::Layer *layer, void *ctx)
+//removed movetimercb
+
+/* ── Delegate ───────────────────────────────────────────────── */
+
+class WindowCoveringDelegate : public Delegate
 {
+public:
+CHIP_ERROR HandleMovement(WindowCoveringType type) override
+{
+    if (type != WindowCoveringType::Lift) return CHIP_NO_ERROR;
 
-    uint16_t endpoint_id   = s_pending_move.endpoint_id;
-    uint16_t matter_target = s_pending_move.matter_target;
+    chip::app::DataModel::Nullable<chip::Percent100ths> target;
+    Attributes::TargetPositionLiftPercent100ths::Get(mEndpoint, target);
+    if (target.IsNull()) return CHIP_NO_ERROR;
 
+    uint16_t matter_target = target.Value();
     int target_pct  = 100 - (matter_target / 100);
     int current_pct = relay_get_position_pct();
 
@@ -126,16 +143,16 @@ static void move_timer_cb(chip::System::Layer *layer, void *ctx)
             motor_timed_cmd_t cmd = {
                 .going_up    = (matter_target == 0),
                 .run_ms      = 0,
-                .endpoint_id = endpoint_id   /* fix #9 */
+                .endpoint_id = mEndpoint
             };
             xQueueOverwrite(s_motor_queue, &cmd);
         } else {
             ESP_LOGW(TAG, "GoToLiftPercentage ignored — position unknown");
         }
-        return;
+        return CHIP_NO_ERROR;
     }
 
-    if (target_pct == current_pct) return;
+    if (target_pct == current_pct) return CHIP_NO_ERROR;
 
     bool going_up = target_pct > current_pct;
     int delta_pct = going_up ? (target_pct - current_pct) : (current_pct - target_pct);
@@ -144,46 +161,24 @@ static void move_timer_cb(chip::System::Layer *layer, void *ctx)
     motor_timed_cmd_t cmd = {
         .going_up    = going_up,
         .run_ms      = run_ms,
-        .endpoint_id = endpoint_id   /* fix #9 */
+        .endpoint_id = mEndpoint
     };
     xQueueOverwrite(s_motor_queue, &cmd);
+
+    return CHIP_NO_ERROR;
 }
-
-/* ── Delegate ───────────────────────────────────────────────── */
-
-class WindowCoveringDelegate : public Delegate
-{
-public:
-    CHIP_ERROR HandleMovement(WindowCoveringType type) override
-    {
-        if (type != WindowCoveringType::Lift) return CHIP_NO_ERROR;
-
-        chip::app::DataModel::Nullable<chip::Percent100ths> target;
-        Attributes::TargetPositionLiftPercent100ths::Get(mEndpoint, target);
-        if (target.IsNull()) return CHIP_NO_ERROR;
-
-        /* fix #9: store both endpoint and target in the struct  */
-        s_pending_move.endpoint_id   = mEndpoint;
-        s_pending_move.matter_target = target.Value();
-
-        chip::DeviceLayer::SystemLayer().StartTimer(
-            chip::System::Clock::Milliseconds32(1100),
-            move_timer_cb, nullptr);
-
-        return CHIP_NO_ERROR;
-    }
 
     CHIP_ERROR HandleStopMotion() override
     {
         xQueueReset(s_motor_queue);
         relay_stop();
-        report_position(mEndpoint);  /* fix #9 */
+        report_position(mEndpoint);
 
         int pct = relay_get_position_pct();
         if (pct >= 0) {
-        uint16_t matter_val = (uint16_t)(10000 - (pct * 100));
-        WindowCovering::Attributes::TargetPositionLiftPercent100ths::Set(mEndpoint, matter_val);
-    }
+            uint16_t matter_val = (uint16_t)(10000 - (pct * 100));
+            WindowCovering::Attributes::TargetPositionLiftPercent100ths::Set(mEndpoint, matter_val);
+        }
         return CHIP_NO_ERROR;
     }
 };
@@ -236,4 +231,12 @@ esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_
     }
 
     return ESP_OK;
+}
+
+
+
+void app_driver_report_initial_state(void)
+{
+    chip::DeviceLayer::PlatformMgr().ScheduleWork(
+        report_initial_state_work, (intptr_t)s_cb_endpoint_id);
 }

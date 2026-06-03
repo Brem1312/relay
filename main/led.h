@@ -24,7 +24,7 @@ extern "C" {
 #include "driver/ledc.h"
 
 /* ─── PIN ────────────────────────────────────────────────────── */
-#define PIN_LED             GPIO_NUM_2
+#define PIN_LED             GPIO_NUM_9
 
 /* ─── LEDC ───────────────────────────────────────────────────── */
 #define LED_LEDC_CHANNEL    LEDC_CHANNEL_0
@@ -39,7 +39,7 @@ extern "C" {
 
 /* ─── MODES ──────────────────────────────────────────────────── */
 typedef enum {
-    LED_OFF = 0,
+    LED_OFF = 1,
     LED_BREATHING,
 } led_mode_t;
 
